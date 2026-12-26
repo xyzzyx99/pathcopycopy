@@ -84,6 +84,20 @@ jobs:
 
       - name: Configure native Release builds in the temporary checkout
         run: |
+          # The sample COM plugins register themselves on both platforms.
+          # Uncheck only their Release Build entries in this runner's solution.
+          $solution = (Resolve-Path 'PathCopyCopy.sln').Path
+          $sln = [IO.File]::ReadAllText($solution)
+          $project = [regex]::Match($sln, '(?m)^Project\([^)]+\)\s*=\s*"TestPlugins",\s*"[^"]+",\s*"(\{[^}]+\})"')
+          if ($project.Success) {
+            $id = [regex]::Escape($project.Groups[1].Value)
+            $entries = '(?im)^[ \t]*' + $id + '\.Release\|(Win32|x64)\.Build\.0\s*=[^\n]*\n?'
+            $removed = [regex]::Matches($sln, $entries).Count
+            $sln = [regex]::Replace($sln, $entries, '')
+            [IO.File]::WriteAllText($solution, $sln, [Text.Encoding]::UTF8)
+            Write-Host "Disabled $removed TestPlugins Release build entries"
+          }
+
           $settings = @'
           <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
             <ClCompile>
