@@ -1,0 +1,171 @@
+name: Path Copy Copy optimized x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      cpu:
+        description: 'x64 CPU target (AVX2 requires a compatible processor)'
+        type: choice
+        options: [AVX2, baseline]
+        default: AVX2
+        required: true
+      installer:
+        description: Build the unsigned Inno Setup installer
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CI: '1'
+      CPU_TARGET: ${{ inputs.cpu }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Locate Visual Studio 2022 and ensure v142 ATL and MFC are available
+        run: |
+          $dir = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $find = "$dir\vswhere.exe"
+          $vs = & $find -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 missing' }
+          $components = @(
+            'Microsoft.VisualStudio.Component.VC.14.29.16.11.x86.x64'
+            'Microsoft.VisualStudio.Component.VC.14.29.16.11.ATL'
+            'Microsoft.VisualStudio.Component.VC.14.29.16.11.ATL.Spectre'
+            'Microsoft.VisualStudio.Component.VC.14.29.16.11.MFC'
+            'Microsoft.VisualStudio.Component.VC.14.29.16.11.MFC.Spectre'
+          )
+          function Test-Toolchain {
+            $paths = & $find -products '*' -requires $components -property installationPath
+            return ($paths -contains $vs)
+          }
+          for ($i = 1; $i -le 2 -and !(Test-Toolchain); $i++) {
+            $params = @('modify', '--installPath', ('"' + $vs + '"'), '--quiet', '--norestart', '--nocache')
+            foreach ($id in $components) { $params += @('--add', $id) }
+            $p = Start-Process "$dir\setup.exe" -ArgumentList $params -Wait -PassThru
+            Write-Host "Setup attempt $i returned $($p.ExitCode)"
+          }
+          if (!(Test-Toolchain)) { throw 'Missing required v142 components after setup' }
+          "$vs\MSBuild\Current\Bin\amd64" >> $env:GITHUB_PATH
+          "VS_ROOT=$vs" >> $env:GITHUB_ENV
+
+      - name: Restore NuGet dependencies
+        run: nuget restore PathCopyCopy.sln -NonInteractive
+
+      - name: Configure native Release builds in the temporary checkout
+        run: |
+          $settings = @'
+          <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+            <ClCompile>
+              <Optimization>MaxSpeed</Optimization>
+              <IntrinsicFunctions>true</IntrinsicFunctions>
+              <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
+              <FunctionLevelLinking>true</FunctionLevelLinking>
+              <WholeProgramOptimization>true</WholeProgramOptimization>
+              <EnablePREfast>false</EnablePREfast>
+              <EnableEnhancedInstructionSet Condition="'$(Platform)'=='x64' and '$(CPU_TARGET)'=='AVX2'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+            </ClCompile>
+            <Link>
+              <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+              <OptimizeReferences>true</OptimizeReferences>
+              <EnableCOMDATFolding>true</EnableCOMDATFolding>
+              <RegisterOutput>false</RegisterOutput>
+            </Link>
+          </ItemDefinitionGroup>
+          '@
+          $marker = '<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"'
+          foreach ($name in 'PathCopyCopy','PathCopyCopyCOMPluginExecutor','PathCopyCopyRegexTester') {
+            $file = Resolve-Path "$name\$name.vcxproj"
+            $xml = [IO.File]::ReadAllText($file.Path)
+            if (!$xml.Contains($marker)) { throw "Missing C++ targets in $name" }
+            $xml = $xml.Replace($marker, $settings + [Environment]::NewLine + $marker)
+            if ($name -eq 'PathCopyCopy') {
+              # Avoid registering the extension on the build host.
+              $xml = $xml.Replace('<PostBuildEvent>', '<PostBuildEvent Condition="false">')
+            }
+            [void]([xml]$xml)
+            [IO.File]::WriteAllText($file.Path, $xml)
+          }
+
+      - name: Build Release dependencies and optimized x64 extension
+        run: |
+          # Both platforms generate the same MIDL headers. Build sequentially.
+          foreach ($platform in 'Win32','x64') {
+            $log = "build-$platform.log"
+            msbuild PathCopyCopy.sln /m:2 /p:Configuration=Release "/p:Platform=$platform" /p:PreferredToolArchitecture=x64 /v:minimal /fl "/flp:logfile=$log;verbosity=normal"
+            if ($LASTEXITCODE) { throw "$platform build failed" }
+          }
+          $commands = Select-String -Path build-x64.log -Pattern 'cl\.exe"?.* /O2\b' | ForEach-Object Line
+          $flags = @('/O2','/GL')
+          if ($env:CPU_TARGET -eq 'AVX2') { $flags += '/arch:AVX2' }
+          foreach ($flag in $flags) {
+            if (!($commands -match [regex]::Escape($flag))) { throw "Compiler flag missing: $flag" }
+          }
+          if (!(Select-String -Path build-x64.log -Pattern '/LTCG\b' -Quiet)) { throw 'Missing /LTCG' }
+          Write-Host "Verified $flags /LTCG"
+          foreach ($name in 'PathCopyCopy.dll','PathCopyCopyCOMPluginExecutor64.exe') {
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path "bin\x64\Release\$name").Path)
+            $offset = [BitConverter]::ToInt32($bytes, 60)
+            if ([BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664) { throw "$name is not AMD64" }
+          }
+
+      - name: Test the regex helper and lowercase support when patched
+        run: |
+          $tester = '.\bin\Win32\Release\PathCopyCopyRegexTester.exe'
+          $patched = Test-Path RegexReplacement.h
+          $format = if ($patched) { '\L$1\E$2' } else { '$1$2' }
+          $expected = if ($patched) { 'report.PDF' } else { 'REPORT.PDF' }
+          $output = @('REPORT.PDF','^([A-Z]+)(\.PDF)$',$format,'n') | & $tester
+          if ($LASTEXITCODE -or !($output -contains "Modified string: $expected")) {
+            throw "Regex test failed: $output"
+          }
+          if (!$patched) { Write-Warning 'Original source detected. Lowercase support is absent.' }
+          if (Test-Path Testing\RegexReplacementTest.cpp) {
+            $dev = "$env:VS_ROOT\Common7\Tools\VsDevCmd.bat"
+            cmd.exe /d /c "call `"$dev`" -arch=x64 -host_arch=x64 -vcvars_ver=14.29 && cl /nologo /EHsc /std:c++17 /O2 Testing\RegexReplacementTest.cpp /Fe:RegexTests.exe && RegexTests.exe"
+            if ($LASTEXITCODE) { throw 'Lowercase regression tests failed' }
+          }
+
+      - name: Upload Release files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: PathCopyCopy-x64-${{ inputs.cpu }}
+          if-no-files-found: error
+          path: |
+            bin/x64/Release/*.dll
+            bin/x64/Release/*.exe
+            bin/x64/Release/*.config
+            bin/x64/Release/fr-CA/*.dll
+            bin/Win32/Release/*.dll
+            bin/Win32/Release/*.exe
+            bin/Win32/Release/*.config
+            bin/Win32/Release/fr-CA/*.dll
+            obj/*/Release/PathCopyCopy/PathCopyCopy.tlb
+
+      - name: Package unsigned installer
+        if: inputs.installer
+        run: iscc /O+ /DSIGNCODE="no" /DDEVBUILD="yes" "Installer\Setup.iss"
+
+      - name: Upload installer
+        if: inputs.installer
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: PathCopyCopy-Setup-x64-${{ inputs.cpu }}
+          path: Installer/Output/*.exe
+          if-no-files-found: error
+
+      - name: Upload MSBuild logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: MSBuild-logs-${{ inputs.cpu }}
+          path: build-*.log
+          if-no-files-found: ignore
