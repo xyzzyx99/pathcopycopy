@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 #include <stdafx.h>
+#include "../../RegexReplacement.h"
 #include <PluginPipelineElements.h>
 #include <PipelinePlugin.h>
 #include <Plugin.h>
@@ -220,7 +221,7 @@ namespace PCC
         if (m_upRegex != nullptr) {
             try {
                 // Perform the find-replace and return the modified string.
-                p_rPath = std::regex_replace(p_rPath, *m_upRegex, m_Format);
+                p_rPath = PCC::ReplaceRegex(p_rPath, *m_upRegex, m_Format);
             } catch (const std::regex_error&) {
                 // Nothing much we can do, we didn't get this at init time...
                 // Probably a problem with the replacement expression.

@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 #include <stdafx.h>
+#include "../../RegexReplacement.h"
 
 #include <regex>
 
@@ -60,7 +61,7 @@ int wmain(int /*argc*/, wchar_t* /*argv*/[])
             reOptions |= std::regex_constants::icase;
         }
         const std::wregex re(regex, reOptions);
-        const std::wstring modified = std::regex_replace(sample, re, format);
+        const std::wstring modified = PCC::ReplaceRegex(sample, re, format);
 
         // Output modified string:
         std::wcout << L"Modified string: " << modified << std::endl;
