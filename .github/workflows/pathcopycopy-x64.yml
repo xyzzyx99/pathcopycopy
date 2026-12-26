@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 60
     env:
       CI: '1'
@@ -30,30 +30,52 @@ jobs:
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-      - name: Locate Visual Studio 2022 and ensure v142 ATL and MFC are available
+      - name: Find MSBuild and prepare the project v142 toolchain
         run: |
           $dir = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
           $find = "$dir\vswhere.exe"
-          $vs = & $find -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild -property installationPath
-          if (!$vs) { throw 'Visual Studio 2022 missing' }
-          $components = @(
-            'Microsoft.VisualStudio.Component.VC.14.29.16.11.x86.x64'
-            'Microsoft.VisualStudio.Component.VC.14.29.16.11.ATL'
-            'Microsoft.VisualStudio.Component.VC.14.29.16.11.ATL.Spectre'
-            'Microsoft.VisualStudio.Component.VC.14.29.16.11.MFC'
-            'Microsoft.VisualStudio.Component.VC.14.29.16.11.MFC.Spectre'
-          )
-          function Test-Toolchain {
-            $paths = & $find -products '*' -requires $components -property installationPath
-            return ($paths -contains $vs)
+          $roots = @()
+          if (Test-Path $find) {
+            $roots += @(& $find -all -prerelease -products '*' -property installationPath)
           }
-          for ($i = 1; $i -le 2 -and !(Test-Toolchain); $i++) {
+          # Also discover installations without relying on installer metadata.
+          foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            $roots += @(Get-ChildItem "$base\Microsoft Visual Studio\*\*" -Directory -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty FullName)
+          }
+          $roots = @($roots | Where-Object {
+            (Test-Path "$_\MSBuild\Current\Bin\amd64\MSBuild.exe") -and
+            (Test-Path "$_\Common7\Tools\VsDevCmd.bat")
+          } | Select-Object -Unique)
+          Write-Host "MSBuild candidates: $($roots -join ', ')"
+          if ($roots.Count -eq 0) { throw 'No x64 MSBuild installation found on this runner' }
+
+          function Find-V142([string]$root) {
+            foreach ($tools in (Get-ChildItem "$root\VC\Tools\MSVC\14.29.*" -Directory -ErrorAction SilentlyContinue)) {
+              $missing = @('bin\Hostx64\x64\cl.exe','bin\Hostx64\x86\cl.exe',
+                'atlmfc\include\atlbase.h','atlmfc\lib\x64\atls.lib','atlmfc\lib\x86\atls.lib') |
+                Where-Object { !(Test-Path (Join-Path $tools.FullName $_)) }
+              if (!$missing) { return $tools.FullName }
+            }
+          }
+          $vs = $roots | Where-Object { Find-V142 $_ } | Select-Object -First 1
+          if (!$vs) {
+            $vs = $roots | Where-Object { $_ -like '*\2022\*' } | Select-Object -First 1
+            if (!$vs) { $vs = $roots[0] }
             $params = @('modify', '--installPath', ('"' + $vs + '"'), '--quiet', '--norestart', '--nocache')
-            foreach ($id in $components) { $params += @('--add', $id) }
-            $p = Start-Process "$dir\setup.exe" -ArgumentList $params -Wait -PassThru
-            Write-Host "Setup attempt $i returned $($p.ExitCode)"
+            foreach ($part in 'x86.x64','ATL','MFC') {
+              $params += @('--add', "Microsoft.VisualStudio.Component.VC.14.29.16.11.$part")
+            }
+            for ($i = 1; $i -le 2; $i++) {
+              Write-Host "Adding v142 to $vs (attempt $i)"
+              $proc = Start-Process "$dir\setup.exe" -ArgumentList $params -Wait -PassThru
+              Write-Host "Visual Studio Installer exit code: $($proc.ExitCode)"
+              if (Find-V142 $vs) { break }
+            }
           }
-          if (!(Test-Toolchain)) { throw 'Missing required v142 components after setup' }
+          $toolchain = Find-V142 $vs
+          if (!$toolchain) { throw "Missing v142 compiler or ATL libraries under $vs after setup" }
+          Write-Host "Using $toolchain"
           "$vs\MSBuild\Current\Bin\amd64" >> $env:GITHUB_PATH
           "VS_ROOT=$vs" >> $env:GITHUB_ENV
 
